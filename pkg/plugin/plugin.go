@@ -131,7 +131,8 @@ func (p *Plugin) CreateContainer(ctx context.Context, pod *api.PodSandbox, conta
 // is necessary because raw block-device volumes appear only in the NRI device
 // section without any CSI-identifying information.
 func (p *Plugin) resolveIOLimits(ctx context.Context, pod *api.PodSandbox, container *api.Container) []ioLimit {
-	log := klog.LoggerWithValues(klog.Background(),
+	// Not klog.LoggerWithValues: it drops the values without contextual logging.
+	log := klog.Background().WithValues(
 		"pod", klog.KRef(pod.GetNamespace(), pod.GetName()),
 		"container", container.GetName())
 
@@ -171,7 +172,8 @@ func (p *Plugin) scanCSIDir(log klog.Logger, dir string) []ioLimit {
 
 		va, err := p.lookupVAByPVName(pvName)
 		if err != nil {
-			log.V(4).Error(err, "Could not look up VolumeAttachment", "pvName", pvName)
+			// Normal for CSI drivers without attach, e.g. S3; V(4).Error would log it anyway.
+			log.V(4).Info("Could not look up VolumeAttachment", "pvName", pvName, "err", err)
 			continue
 		}
 		log.V(4).Info("Resolved VolumeAttachment", "pvName", pvName, "attachmentID", va.Name)

@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Log lines about volume lookups now include the pod and container.
+- A CSI volume without a `VolumeAttachment`, for example from a driver that does
+  not attach volumes, is no longer logged as an error.
+
 ## [0.1.3] - 2026-07-06
 
 ### Added
