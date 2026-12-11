@@ -26,10 +26,36 @@ following keys from that map:
 | `qos.linbit.com/wiops` | no | Maximum write IOPS |
 
 If `qos.linbit.com/device` is absent the volume is ignored. Omitting a limit key leaves that dimension unlimited.
-Limits take effect the next time a container mounting the volume is (re)started.
+Limits take effect the next time a container mounting the volume is (re)started, or at once with
+[live updates](#live-updates).
 
 The CSI driver is responsible for computing the limit values — from PVC annotations, StorageClass parameters, or any
 other source. `nri-volume-qos` has no opinion on where they come from.
+
+### Live updates
+
+With `--live-updates` the plugin also changes `io.max` of running containers, without a restart, when the
+`qos.linbit.com/*` metadata of a `VolumeAttachment` on its node changes, or such a `VolumeAttachment` is added (it can
+reach the plugin after the container was created).
+
+It writes all four keys of each limited device, `max` for keys without a limit, and `max` for all keys of a device that
+has no limits any more. The update goes through the runtime (NRI `UpdateContainers`), so the runtime keeps the container
+spec in sync. Each update is logged (`Updating io.max of running container`). A failed update is logged and retried with
+backoff.
+
+- `--live-updates=dry-run` only logs (`Would update io.max of running container (dry run)`).
+- Running containers come from the pod status, not from the NRI `Synchronize` request: that one carries every
+  container of the node with its environment, about 100 MiB on nodes with many services. At start the plugin waits up
+  to 10s for the pod list before it connects to the runtime, so the two do not peak in memory together.
+- After a plugin restart the `io.max` of running containers is unknown, so each container with limits gets them written
+  once. Containers without limits are not touched: limits removed while the plugin was down stay until the container
+  restarts.
+- All containers are checked again every `--resync-period` (default 10m).
+- When the `VolumeAttachment` or the device of a volume is not found, its limits are kept.
+- Needs `list` and `watch` on `pods` (in the chart and the manifest). Without it the plugin logs `pods is forbidden`
+  and only sets limits at container start.
+- Pods with more than one limited volume need runc 1.2 or newer, also at container start: older runc writes all
+  `io.max` lines at once, and the kernel rejects that.
 
 ## Requirements
 
@@ -74,7 +100,8 @@ kubectl apply -f deploy/daemonset.yaml
 ```
 
 Both methods create a `ServiceAccount`, `ClusterRole`, `ClusterRoleBinding`, and a `DaemonSet` in the `kube-system`
-namespace. The DaemonSet requires read access to `volumeattachments` and mounts three host paths:
+namespace. The DaemonSet requires read access to `volumeattachments` (and to `pods` with live updates) and mounts three
+host paths:
 
 | Host path | Mount | Purpose |
 |---|---|---|
@@ -92,6 +119,10 @@ The plugin binary accepts the following flags:
 --nri-plugin-name string    NRI plugin name (default "qos.linbit.com")
 --nri-plugin-idx string     NRI plugin index; controls ordering relative to other NRI plugins (default "90")
 --kubeconfig string         Path to a kubeconfig file; defaults to in-cluster config when empty
+--live-updates string       Update io.max of running containers when their limits change: off, dry-run or on
+                            (default "off"; "--live-updates" alone means on)
+--resync-period duration    With --live-updates, period of the check of all running containers; 0 disables it
+                            (default 10m0s)
 ```
 
 ## How it works
@@ -112,6 +143,10 @@ The plugin binary accepts the following flags:
 
 4. The plugin returns a `ContainerAdjustment` with `Unified["io.max"]` set to the collected entries. The container
    runtime applies them to the container cgroup at creation time.
+
+5. With `--live-updates` the plugin also watches the pods of its node and their running containers, and on a change
+   resolves the limits again as in step 3. If they differ from what the container has, it sends a `ContainerUpdate`
+   with the new `io.max`.
 
 ## Building
 

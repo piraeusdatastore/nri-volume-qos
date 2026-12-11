@@ -6,7 +6,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/containerd/nri/pkg/api"
 	"github.com/containerd/nri/pkg/stub"
@@ -30,6 +32,12 @@ type Options struct {
 	PluginIdx      string
 	KubeletPodsDir string
 	HostPrefixDir  string
+	// LiveUpdates updates io.max of running containers when their limits change.
+	LiveUpdates bool
+	// DryRun only logs the live updates.
+	DryRun bool
+	// ResyncPeriod is the period of the full live update check; 0 disables it.
+	ResyncPeriod time.Duration
 }
 
 // Plugin is an NRI plugin that applies cgroupv2 io.max limits to containers
@@ -42,10 +50,12 @@ type Plugin struct {
 	vaIndexer       cache.Indexer
 	vasSynced       cache.InformerSynced
 	informerFactory informers.SharedInformerFactory
+	live            *liveUpdater
 }
 
 // ioLimit holds a resolved per-device IO limit ready to be written to io.max.
 type ioLimit struct {
+	pv           string
 	major, minor uint32
 	rbps, wbps   uint64
 	riops, wiops uint64
@@ -68,7 +78,17 @@ func New(opts Options) (*Plugin, error) {
 		informerFactory: factory,
 	}
 
-	s, err := stub.New(p,
+	var handler interface{} = p
+	if opts.LiveUpdates {
+		l, err := newLiveUpdater(p, vaInformer.Informer(), opts)
+		if err != nil {
+			return nil, err
+		}
+		p.live = l
+		handler = l
+	}
+
+	s, err := stub.New(handler,
 		stub.WithPluginName(opts.PluginName),
 		stub.WithPluginIdx(opts.PluginIdx),
 	)
@@ -90,6 +110,10 @@ func (p *Plugin) Run(ctx context.Context) error {
 	}
 	klog.InfoS("VolumeAttachment informer cache synced")
 
+	if p.live != nil {
+		p.live.start(ctx)
+	}
+
 	if err := p.stub.Run(ctx); err != nil && ctx.Err() == nil {
 		return err
 	}
@@ -101,10 +125,15 @@ func (p *Plugin) Run(ctx context.Context) error {
 // The returned ContainerAdjustment carries io.max entries in the cgroupv2
 // Unified map; the runtime writes them to the container cgroup at creation
 // time, so we never touch the cgroup filesystem directly.
-func (p *Plugin) CreateContainer(ctx context.Context, pod *api.PodSandbox, container *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
-	limits := p.resolveIOLimits(ctx, pod, container)
+func (p *Plugin) CreateContainer(_ context.Context, pod *api.PodSandbox, container *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
+	limits, _ := p.resolveIOLimits(pod, container.GetName())
+	return ioMaxAdjustment(pod, container, limits), nil, nil
+}
+
+// ioMaxAdjustment returns the adjustment that sets io.max to limits, nil without limits.
+func ioMaxAdjustment(pod *api.PodSandbox, container *api.Container, limits []ioLimit) *api.ContainerAdjustment {
 	if len(limits) == 0 {
-		return nil, nil, nil
+		return nil
 	}
 
 	var lines []string
@@ -120,7 +149,7 @@ func (p *Plugin) CreateContainer(ctx context.Context, pod *api.PodSandbox, conta
 		"container", container.GetName(),
 		"entries", len(limits))
 
-	return adj, nil, nil
+	return adj
 }
 
 // resolveIOLimits walks the kubelet pod volume directories to discover all CSI
@@ -130,24 +159,28 @@ func (p *Plugin) CreateContainer(ctx context.Context, pod *api.PodSandbox, conta
 // Walking the kubelet directory rather than inspecting container.GetMounts()
 // is necessary because raw block-device volumes appear only in the NRI device
 // section without any CSI-identifying information.
-func (p *Plugin) resolveIOLimits(ctx context.Context, pod *api.PodSandbox, container *api.Container) []ioLimit {
-	log := klog.LoggerWithValues(klog.Background(),
+//
+// unresolved lists the PVs whose VolumeAttachment or device was not found.
+func (p *Plugin) resolveIOLimits(pod *api.PodSandbox, containerName string) (limits []ioLimit, unresolved []string) {
+	// Not klog.LoggerWithValues: it drops the values without contextual logging.
+	log := klog.Background().WithValues(
 		"pod", klog.KRef(pod.GetNamespace(), pod.GetName()),
-		"container", container.GetName())
+		"container", containerName)
 
 	podDir := filepath.Join(p.kubeletPodsDir, pod.GetUid())
 	log.V(4).Info("Scanning kubelet pod directory", "podDir", podDir)
 
-	var limits []ioLimit
 	for _, csiDir := range []string{
 		filepath.Join(podDir, "volumes", "kubernetes.io~csi"),
 		filepath.Join(podDir, "volumeDevices", "kubernetes.io~csi"),
 	} {
-		limits = append(limits, p.scanCSIDir(log, csiDir)...)
+		l, u := p.scanCSIDir(log, csiDir)
+		limits = append(limits, l...)
+		unresolved = append(unresolved, u...)
 	}
 
 	log.V(4).Info("Finished resolving IO limits", "count", len(limits))
-	return limits
+	return limits, unresolved
 }
 
 // scanCSIDir reads entries from a kubernetes.io~csi volume directory and
@@ -155,23 +188,24 @@ func (p *Plugin) resolveIOLimits(ctx context.Context, pod *api.PodSandbox, conta
 // mount directories (.../volumes/kubernetes.io~csi/<pvName>/) and block-device
 // symlinks (.../volumeDevices/kubernetes.io~csi/<pvName>) after the PV name,
 // so we can look up the VolumeAttachment directly from the index.
-func (p *Plugin) scanCSIDir(log klog.Logger, dir string) []ioLimit {
+func (p *Plugin) scanCSIDir(log klog.Logger, dir string) (limits []ioLimit, unresolved []string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if !os.IsNotExist(err) {
 			log.V(4).Error(err, "Failed to read CSI directory", "dir", dir)
 		}
-		return nil
+		return nil, nil
 	}
 
-	var limits []ioLimit
 	for _, entry := range entries {
 		pvName := entry.Name()
 		log.V(4).Info("Found CSI volume entry", "pvName", pvName)
 
 		va, err := p.lookupVAByPVName(pvName)
 		if err != nil {
-			log.V(4).Error(err, "Could not look up VolumeAttachment", "pvName", pvName)
+			// Normal for CSI drivers without attach, e.g. S3; V(4).Error would log it anyway.
+			log.V(4).Info("Could not look up VolumeAttachment", "pvName", pvName, "err", err)
+			unresolved = append(unresolved, pvName)
 			continue
 		}
 		log.V(4).Info("Resolved VolumeAttachment", "pvName", pvName, "attachmentID", va.Name)
@@ -186,10 +220,12 @@ func (p *Plugin) scanCSIDir(log klog.Logger, dir string) []ioLimit {
 		major, minor, err := deviceMajorMinor(path.Join(p.hostPrefixDir, ml.Device))
 		if err != nil {
 			log.Error(err, "Failed to stat device", "device", ml.Device, "attachmentID", va.Name)
+			unresolved = append(unresolved, pvName)
 			continue
 		}
 
 		limit := ioLimit{
+			pv:    pvName,
 			major: major, minor: minor,
 			rbps: ml.RBPS, wbps: ml.WBPS,
 			riops: ml.RIOPS, wiops: ml.WIOPS,
@@ -203,7 +239,7 @@ func (p *Plugin) scanCSIDir(log klog.Logger, dir string) []ioLimit {
 			"riops", ml.RIOPS, "wiops", ml.WIOPS)
 	}
 
-	return limits
+	return limits, unresolved
 }
 
 // lookupVAByPVName finds the VolumeAttachment for pvName on the current node
@@ -263,4 +299,18 @@ func formatIOMaxEntry(l ioLimit) string {
 		fmt.Fprintf(&b, " wiops=%d", l.wiops)
 	}
 	return b.String()
+}
+
+// formatIOMaxEntryFull is formatIOMaxEntry with all four keys, "max" for no
+// limit, so that a write to a running container also lifts earlier limits.
+func formatIOMaxEntryFull(l ioLimit) string {
+	return fmt.Sprintf("%d:%d rbps=%s wbps=%s riops=%s wiops=%s",
+		l.major, l.minor, maxOr(l.rbps), maxOr(l.wbps), maxOr(l.riops), maxOr(l.wiops))
+}
+
+func maxOr(v uint64) string {
+	if v == 0 {
+		return "max"
+	}
+	return strconv.FormatUint(v, 10)
 }
