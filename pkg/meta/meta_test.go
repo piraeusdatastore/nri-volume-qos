@@ -64,3 +64,46 @@ func TestParseLimits(t *testing.T) {
 		})
 	}
 }
+
+func TestOverride(t *testing.T) {
+	cases := []struct {
+		name string
+		l, o Limits
+		want Limits
+	}{
+		{
+			name: "both empty",
+		},
+		{
+			name: "only other set",
+			l:    Limits{Device: "/dev/drbd1000"},
+			o:    Limits{RIOPS: 1000, WBPS: 100},
+			want: Limits{Device: "/dev/drbd1000", RIOPS: 1000, WBPS: 100},
+		},
+		{
+			name: "only receiver set",
+			l:    Limits{RIOPS: 1000, WBPS: 100},
+			want: Limits{RIOPS: 1000, WBPS: 100},
+		},
+		{
+			name: "other wins where set, higher or lower",
+			l:    Limits{RBPS: 200, WBPS: 100, RIOPS: 3000, WIOPS: 3000},
+			o:    Limits{RBPS: 500, WBPS: 50, RIOPS: 1000},
+			want: Limits{RBPS: 500, WBPS: 50, RIOPS: 1000, WIOPS: 3000},
+		},
+		{
+			name: "device of other is ignored",
+			l:    Limits{Device: "/dev/drbd1000"},
+			o:    Limits{Device: "/dev/drbd1001", RIOPS: 10},
+			want: Limits{Device: "/dev/drbd1000", RIOPS: 10},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.l.Override(tc.o); got != tc.want {
+				t.Errorf("got %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}

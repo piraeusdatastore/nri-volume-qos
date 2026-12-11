@@ -88,6 +88,23 @@ func FromMap(m map[string]string) (Limits, bool) {
 	return l, found
 }
 
+// Override returns l with each limit that is set in o replaced by the one in o.
+// Zero means not set. Device is taken from l.
+func (l Limits) Override(o Limits) Limits {
+	l.RBPS = overrideLimit(l.RBPS, o.RBPS)
+	l.WBPS = overrideLimit(l.WBPS, o.WBPS)
+	l.RIOPS = overrideLimit(l.RIOPS, o.RIOPS)
+	l.WIOPS = overrideLimit(l.WIOPS, o.WIOPS)
+	return l
+}
+
+func overrideLimit(a, b uint64) uint64 {
+	if b != 0 {
+		return b
+	}
+	return a
+}
+
 // ParseLimits parses the qos.linbit.com/* IO limits from a parameter map, such
 // as a StorageClass's parameters. Unlike FromMap it is strict: a limit that is
 // present but cannot be parsed (or is negative) returns an error. The device
