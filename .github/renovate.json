@@ -7,5 +7,8 @@
   "postUpdateOptions": [
     "gomodTidy"
   ],
-  "osvVulnerabilityAlerts": true
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "groupName": "security updates"
+  }
 }
